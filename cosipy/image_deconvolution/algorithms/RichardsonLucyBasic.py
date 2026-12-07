@@ -53,7 +53,9 @@ class RichardsonLucyBasic(DeconvolutionAlgorithmBase):
             if os.path.isdir(self.save_results_directory):
                 logger.warning(f"A directory {self.save_results_directory} already exists. Files in {self.save_results_directory} may be overwritten. Make sure that is not a problem.")
             else:
-                os.makedirs(self.save_results_directory)
+                # exist_ok: under MPI every process gets here, and another
+                # one may create the directory between the check and this call.
+                os.makedirs(self.save_results_directory, exist_ok=True)
 
         # update parameter summary
         self._parameter_summary += [

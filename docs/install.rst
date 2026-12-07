@@ -64,6 +64,31 @@ would result in::
 NOTE: MacOS users with an M-series chip are recommended to install healpy and pytorch
 through conda instead of pip. See `OMP: Error #15`_ below.
 
+Enable MPI parallelization ([MPI])
+----------------------------------
+
+Unbinned image deconvolution can split its events, and its response matrix,
+over several MPI processes (``UnbinnedImageDataInterfaceMonoMPI``). This needs
+``mpi4py`` and an MPI library. The simplest way to get both is conda::
+
+    conda install -c conda-forge mpi4py openmpi
+
+or, with an MPI library already installed (e.g. on a cluster)::
+
+    pip install -e '.[MPI]'
+
+Then run a script under ``mpiexec``, e.g.
+``docs/tutorials/image_deconvolution/unbinned_RL_mpi.py``::
+
+    mpiexec -n 4 python unbinned_RL_mpi.py --help
+
+To test it::
+
+    mpiexec -n 3 python -m pytest tests/interfaces/test_unbinned_image_data_interface_mpi.py
+
+Without ``mpiexec`` the same tests run the processes as threads, so they need
+no MPI.
+
 Troubleshooting
 ---------------
 

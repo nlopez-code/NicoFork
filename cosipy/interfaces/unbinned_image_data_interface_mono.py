@@ -403,6 +403,34 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
         return values
 
     # ------------------------------------------------------------------
+    # Hooks for splitting the events over several processes
+    # ------------------------------------------------------------------
+    #
+    # Every sum over events, and the exposure integral, goes through these two
+    # methods.  Here they do nothing.
+    # :py:class:`~cosipy.interfaces.unbinned_image_data_interface_mpi.UnbinnedImageDataInterfaceMonoMPI`
+    # overrides them so that each MPI process holds a block of the events and
+    # every process still gets the global T-product, background products,
+    # log-likelihood and exposure.
+
+    def _global_sum(self, x):
+        """Sum of a partial result over every block of events.
+
+        ``x`` is a float or a float64 array.  With all the events in this
+        process it is already the total.
+        """
+
+        return x
+
+    def _exposure_pixel_range(self):
+        """``(start, stop)`` of the pixels whose exposure this process integrates.
+
+        The other pixels are left at zero and filled in by ``_global_sum``.
+        """
+
+        return 0, self._npix
+
+    # ------------------------------------------------------------------
     # Response and exposure
     # ------------------------------------------------------------------
 
@@ -546,12 +574,14 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
             if chunk_starts is not None:
                 livetime = np.add.reduceat(livetime, chunk_starts)
 
-        exposure = np.empty(self._npix, dtype=float)
+        pix_start, pix_stop = self._exposure_pixel_range()
+
+        exposure = np.zeros(self._npix, dtype=float)
         cache_earth_occ = sc.cache_earth_occ
         sc.cache_earth_occ = True
         try:
-            for start in range(0, self._npix, block):
-                stop = min(start + block, self._npix)
+            for start in range(pix_start, pix_stop, block):
+                stop = min(start + block, pix_stop)
 
                 # v_sc[t, j] = rot_intervals[t] @ att_vecs[j]
                 v_sc = np.einsum(
@@ -574,10 +604,14 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
                         visible = livetime
                     exposure[j] = aeff[:, j - start] @ visible  # cm^2 s
 
-                logger.info("... %.1f%% complete.", 100.0 * stop / self._npix)
+                logger.info(
+                    "... %.1f%% complete.",
+                    100.0 * (stop - pix_start) / (pix_stop - pix_start),
+                )
         finally:
             sc.cache_earth_occ = cache_earth_occ
 
+        exposure = self._global_sum(exposure)
         exposure *= self._pixarea  # cm^2 s sr
 
         return Histogram(
@@ -717,7 +751,7 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
 
         values = self._contents(dataspace_histogram)[: self._n_events]
 
-        tprod = self.response_matrix @ values * self._pixarea
+        tprod = self._global_sum(self.response_matrix @ values * self._pixarea)
 
         return Histogram(
             self._model_axes,
@@ -744,7 +778,7 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
         values = self._contents(dataspace_histogram)[: self._n_events]
         density = self.bkg_model(key).contents[: self._n_events]
 
-        return float(np.dot(density, values))
+        return float(self._global_sum(float(np.dot(density, values))))
 
     def calc_log_likelihood(self, expectation):
         """
@@ -769,4 +803,7 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
         density = np.maximum(contents[: self._n_events], NUMERICAL_ZERO)
         expected_total = contents[self._i_norm]
 
-        return float(np.sum(np.log(density)) - expected_total)
+        # Lambda is global already, so it is subtracted once, after the sum.
+        log_density_sum = self._global_sum(float(np.sum(np.log(density))))
+
+        return float(log_density_sum - expected_total)

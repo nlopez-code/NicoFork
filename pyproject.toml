@@ -34,6 +34,9 @@ dependencies = [
 # If you update the packages here, make sure to do the same changes in
 # cosipy.__init__.py _has_ml
 ML = ["torch", "torch_geometric", "normflows", "sphericart[torch]"]
+# MPI parallelization, e.g. UnbinnedImageDataInterfaceMonoMPI.  mpi4py needs an
+# MPI library (Open MPI, MPICH); `conda install -c conda-forge mpi4py` brings one.
+MPI = ["mpi4py"]
 
 [project.urls]
 Homepage = "https://github.com/cositools/cosipy"
