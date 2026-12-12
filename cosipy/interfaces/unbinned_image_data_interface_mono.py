@@ -459,24 +459,75 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
         )
 
         matrix = np.zeros((self._npix, self._n_events), dtype=float)
+        self._fill_response_rows(matrix, 0)
 
-        for j, (v_att, v_gcrs) in enumerate(zip(self._att_vecs, self._gcrs_vecs)):
+        return matrix
+
+    def build_response_block(self, start, stop):
+        """Rows ``start:stop`` of :attr:`response_matrix`, shape ``(stop - start, n_events)``.
+
+        Every row (pixel) of the sky response is computed independently of
+        the others, so the matrix can be built in blocks -- in separate
+        processes or batch jobs -- and assembled in row order to give exactly
+        :attr:`response_matrix`.  Pass the assembled matrix back through the
+        ``response_matrix`` argument of the constructor.
+
+        This does not build or cache the full matrix.  Under
+        :py:class:`~cosipy.interfaces.unbinned_image_data_interface_mpi.UnbinnedImageDataInterfaceMonoMPI`
+        the rows cover only this process's events.
+
+        Parameters
+        ----------
+        start, stop : int
+            Pixel range, with Python slice semantics (``stop`` excluded;
+            negative values count from the end; out-of-range values are
+            clipped).
+
+        Returns
+        -------
+        numpy.ndarray
+            float64 array of shape ``(stop - start, n_events)``.
+        """
+
+        start, stop, _ = slice(start, stop).indices(self._npix)
+        block = np.zeros((max(stop - start, 0), self._n_events), dtype=float)
+
+        logger.info(
+            "Building sky response rows %d:%d of %d x %d events (%.2f GB)...",
+            start,
+            stop,
+            self._npix,
+            self._n_events,
+            block.nbytes / 1024**3,
+        )
+
+        self._fill_response_rows(block, start)
+
+        return block
+
+    def _fill_response_rows(self, out, start):
+        """Fill ``out`` (shape ``(nrows, n_events)``) with rows ``start:start + nrows``."""
+
+        nrows = len(out)
+
+        for i in range(nrows):
+            j = start + i
+            v_att, v_gcrs = self._att_vecs[j], self._gcrs_vecs[j]
+
             photons = self._photons_from_direction(self._rot_to_sc @ v_att)
 
-            matrix[j, :] = asarray(
+            out[i, :] = asarray(
                 self._irf.differential_effective_area_cm2(photons, self._events),
                 np.float64,
             )
-            matrix[j, :] *= self._event_live_fraction
+            out[i, :] *= self._event_live_fraction
 
             if self._earth_occultation:
                 occluded = self._sc_at_events._get_earth_occ(v_gcrs)[self._event_time_index]
-                matrix[j, occluded] = 0.0
+                out[i, occluded] = 0.0
 
-            if (j + 1) % 100 == 0 or (j + 1) == self._npix:
-                logger.info("... %.1f%% complete.", 100.0 * (j + 1) / self._npix)
-
-        return matrix
+            if (i + 1) % 100 == 0 or (i + 1) == nrows:
+                logger.info("... %.1f%% complete.", 100.0 * (i + 1) / nrows)
 
     def _photons_from_direction(self, v_sc):
         """Photon list arriving from the given directions in the spacecraft frame.
@@ -533,6 +584,67 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
 
         logger.info("Integrating the exposure map over the spacecraft history...")
 
+        # This process integrates its own pixels (all of them unless the
+        # pixels are split over MPI processes); _global_sum fills in the
+        # rest.  The ranges do not overlap and the other entries are exactly
+        # 0, so the sum adds nothing to a pixel's value.
+        pix_start, pix_stop = self._exposure_pixel_range()
+
+        exposure = np.zeros(self._npix, dtype=float)
+        exposure[pix_start:pix_stop] = self._integrate_exposure(
+            pix_start, pix_stop, n_time_samples
+        )
+        exposure = self._global_sum(exposure)
+
+        return Histogram(
+            self._model_axes,
+            contents=exposure.reshape(self._npix, 1),
+            copy_contents=False,
+        )
+
+    def build_exposure_block(self, start, stop):
+        """Exposure of pixels ``start:stop`` in cm^2 s sr, shape ``(stop - start,)``.
+
+        Like the rows of :attr:`response_matrix`, the exposure of each pixel
+        is independent of the others, so it can be integrated in blocks -- in
+        separate processes or batch jobs -- and concatenated in pixel order.
+        Pass the result back through the ``exposure_map`` argument of the
+        constructor.
+
+        This is the exposure over the whole history, *not* scaled by
+        ``event_fraction``: the constructor applies that to a supplied
+        ``exposure_map``.  It does not build or cache :attr:`exposure_map`.
+        Under the MPI subclass it is local to this process: it is not split
+        over, or summed across, the processes.
+
+        Parameters
+        ----------
+        start, stop : int
+            Pixel range, with Python slice semantics (``stop`` excluded;
+            negative values count from the end; out-of-range values are
+            clipped).
+
+        Returns
+        -------
+        numpy.ndarray
+            float64 array of shape ``(stop - start,)``.
+        """
+
+        start, stop, _ = slice(start, stop).indices(self._npix)
+        stop = max(stop, start)
+
+        logger.info(
+            "Integrating the exposure of pixels %d:%d of %d over the spacecraft history...",
+            start,
+            stop,
+            self._npix,
+        )
+
+        return self._integrate_exposure(start, stop, self._n_time_samples)
+
+    def _integrate_exposure(self, first, last, n_time_samples):
+        """Exposure of pixels ``first:last`` in cm^2 s sr, as a float64 array."""
+
         sc = self._sc_history
         n_intervals = sc.nintervals
 
@@ -574,14 +686,12 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
             if chunk_starts is not None:
                 livetime = np.add.reduceat(livetime, chunk_starts)
 
-        pix_start, pix_stop = self._exposure_pixel_range()
-
-        exposure = np.zeros(self._npix, dtype=float)
+        exposure = np.empty(last - first, dtype=float)
         cache_earth_occ = sc.cache_earth_occ
         sc.cache_earth_occ = True
         try:
-            for start in range(pix_start, pix_stop, block):
-                stop = min(start + block, pix_stop)
+            for start in range(first, last, block):
+                stop = min(start + block, last)
 
                 # v_sc[t, j] = rot_intervals[t] @ att_vecs[j]
                 v_sc = np.einsum(
@@ -602,23 +712,17 @@ class UnbinnedImageDataInterfaceMono(ImageDeconvolutionDataInterfaceBase):
                             visible = np.add.reduceat(visible, chunk_starts)
                     else:
                         visible = livetime
-                    exposure[j] = aeff[:, j - start] @ visible  # cm^2 s
+                    exposure[j - first] = aeff[:, j - start] @ visible  # cm^2 s
 
                 logger.info(
-                    "... %.1f%% complete.",
-                    100.0 * (stop - pix_start) / (pix_stop - pix_start),
+                    "... %.1f%% complete.", 100.0 * (stop - first) / max(last - first, 1)
                 )
         finally:
             sc.cache_earth_occ = cache_earth_occ
 
-        exposure = self._global_sum(exposure)
         exposure *= self._pixarea  # cm^2 s sr
 
-        return Histogram(
-            self._model_axes,
-            contents=exposure.reshape(self._npix, 1),
-            copy_contents=False,
-        )
+        return exposure
 
     # ------------------------------------------------------------------
     # Background models

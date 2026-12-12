@@ -26,7 +26,7 @@ from cosipy.image_deconvolution import (
     DataInterfaceCollection,
     RichardsonLucyAdvanced,
 )
-from cosipy.interfaces.unbinned_image_data_interface import (
+from cosipy.interfaces.unbinned_image_data_interface_mono import (
     UnbinnedImageDataInterfaceMono,
 )
 from cosipy.interfaces.unbinned_image_data_interface_mpi import (
@@ -35,7 +35,7 @@ from cosipy.interfaces.unbinned_image_data_interface_mpi import (
     event_block,
 )
 
-from .test_unbinned_image_data_interface import (
+from .test_unbinned_image_data_interface_mono import (
     ENERGY,
     ENERGY_EDGES,
     NPIX,

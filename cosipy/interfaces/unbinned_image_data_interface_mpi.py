@@ -75,7 +75,7 @@ import logging
 
 import numpy as np
 
-from .unbinned_image_data_interface import UnbinnedImageDataInterfaceMono
+from .unbinned_image_data_interface_mono import UnbinnedImageDataInterfaceMono
 
 try:
     from mpi4py import MPI

@@ -388,6 +388,103 @@ def test_precomputed_response_matrix_skips_the_irf():
     assert irf.energies == []  # neither the response nor the exposure was rebuilt
 
 
+@pytest.mark.parametrize("earth_occultation", [True, False])
+def test_response_blocks_assemble_to_the_full_matrix(earth_occultation):
+    # Blocks of uneven size, including an empty one, cover every pixel once.
+    live_fraction = np.linspace(0.5, 1.0, N_INTERVALS)
+    sc_history = make_history(live_fraction=live_fraction)
+    events = make_events(sc_history)
+
+    full = make_interface(sc_history, events, earth_occultation=earth_occultation)
+    blocked = make_interface(sc_history, events, earth_occultation=earth_occultation)
+
+    edges = [0, 5, 5, 17, NPIX]
+    blocks = [blocked.build_response_block(a, b) for a, b in zip(edges[:-1], edges[1:])]
+
+    assert [len(b) for b in blocks] == [5, 0, 12, NPIX - 17]
+    assembled = np.concatenate(blocks)
+    np.testing.assert_array_equal(assembled, full.response_matrix)
+
+    # Building blocks does not build (or cache) the full matrix ...
+    assert blocked._response_matrix is None
+
+    # ... and the assembled matrix goes back in through the constructor.
+    reused = make_interface(sc_history, events, response_matrix=assembled,
+                            earth_occultation=earth_occultation)
+    np.testing.assert_array_equal(reused.response_matrix, full.response_matrix)
+
+
+def test_response_block_uses_slice_semantics():
+    sc_history = make_history()
+    events = make_events(sc_history)
+    interface = make_interface(sc_history, events)
+
+    np.testing.assert_array_equal(
+        interface.build_response_block(-3, None),
+        interface.response_matrix[-3:],
+    )
+    assert interface.build_response_block(NPIX, NPIX + 10).shape == (0, events.nevents)
+
+
+@pytest.mark.parametrize("earth_occultation", [True, False])
+@pytest.mark.parametrize("n_time_samples", [5000, 7])
+def test_exposure_blocks_assemble_to_the_full_exposure(earth_occultation, n_time_samples):
+    # Blocks of uneven size, including an empty one, cover every pixel once.
+    # The Earth sits on +x so that some pixels are occulted.
+    live_fraction = np.linspace(0.5, 1.0, N_INTERVALS)
+    sc_history = make_history(live_fraction=live_fraction)
+    events = make_events(sc_history)
+    kwargs = dict(earth_occultation=earth_occultation, n_time_samples=n_time_samples,
+                  event_fraction=0.25)
+
+    full = make_interface(sc_history, events, **kwargs)
+    blocked = make_interface(sc_history, events, **kwargs)
+
+    edges = [0, 5, 5, 17, NPIX]
+    blocks = [blocked.build_exposure_block(a, b) for a, b in zip(edges[:-1], edges[1:])]
+
+    assert [len(b) for b in blocks] == [5, 0, 12, NPIX - 17]
+    assembled = np.concatenate(blocks)
+
+    # Unscaled by event_fraction: the whole-history exposure.
+    whole = np.asarray(full._build_exposure_map(n_time_samples).contents)[:, 0]
+    np.testing.assert_allclose(assembled, whole, rtol=1e-12)
+
+    # Building blocks does not build (or cache) the exposure map ...
+    assert blocked._exposure_map is None
+
+    # ... and the assembled exposure goes back in through the constructor,
+    # which applies event_fraction to it as it does to the one it builds.
+    reused = make_interface(sc_history, events, exposure_map=assembled, **kwargs)
+    np.testing.assert_allclose(
+        reused.exposure_map.contents, full.exposure_map.contents, rtol=1e-12
+    )
+
+
+@pytest.mark.parametrize("max_photons", [1, 100])
+def test_exposure_blocks_do_not_depend_on_batching(monkeypatch, max_photons):
+    # A block that starts mid-way through an IRF batch of the full map.
+    sc_history = make_history(location_axis=(0.0, 0.0, 1.0))
+    interface = make_interface(sc_history, make_events(sc_history))
+    whole = np.asarray(interface._build_exposure_map(N_INTERVALS).contents)[:, 0]
+
+    monkeypatch.setattr(
+        "cosipy.interfaces.unbinned_image_data_interface_mono._MAX_PHOTONS_PER_CALL",
+        max_photons,
+    )
+    np.testing.assert_allclose(interface.build_exposure_block(3, 20), whole[3:20], rtol=1e-12)
+
+
+def test_exposure_block_uses_slice_semantics():
+    sc_history = make_history()
+    interface = make_interface(sc_history, make_events(sc_history))
+    whole = np.asarray(interface._build_exposure_map(interface._n_time_samples).contents)[:, 0]
+
+    np.testing.assert_allclose(interface.build_exposure_block(-3, None), whole[-3:], rtol=1e-12)
+    assert interface.build_exposure_block(NPIX, NPIX + 10).shape == (0,)
+    assert interface.build_exposure_block(10, 4).shape == (0,)
+
+
 def test_events_in_dead_intervals_warn(caplog):
     live_fraction = np.ones(N_INTERVALS)
     live_fraction[0] = 0.0
